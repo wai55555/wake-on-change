@@ -1,0 +1,29 @@
+{
+ "mode": "shadow",
+ "safety_interval_secs": 21600,
+ "suppress_window_secs": 1800,
+ "failure_wake_threshold": 3,
+ "pi_dispatch_dir": "~/workspace/pi-dispatch-tool",
+ "targets": [
+  {
+   "id": "discover-prs",
+   "kind": "discover",
+   "owner": "your-github-name",
+   "known_prs_path": "~/workspace/github-review-plan/known-prs.md"
+  },
+  {
+   "id": "myrepo-pr1",
+   "kind": "pr",
+   "repo": "your-github-name/myrepo",
+   "pr": 1,
+   "private": true,
+   "head_branch": "dev",
+   "base_branch": "main",
+   "hfs_base": "http://100.x.x.x",
+   "repo_dir": "myrepo",
+   "project": "myproject",
+   "queued_stall_secs": 1800,
+   "sent_stall_secs": 5400
+  }
+ ]
+}
