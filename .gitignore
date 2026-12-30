@@ -1,0 +1,11 @@
+# whitelist: only listed paths are tracked
+/*
+!/.gitignore
+!/README.md
+!/README.ja.md
+!/LICENSE
+!/detector.py
+!/test_detector.py
+!/config.example.json
+!/examples/
+!/examples/**
