@@ -11,14 +11,17 @@ cron で定期起床してエージェントが「変化あるか」を見に行
 - pr: PR単位。複合信号のいずれかが変わったら起床。
   head SHA / base SHA（dev→main マージでは head が動かないため必須）/
   PR state（publicのみAPI）/ 対象プロジェクトの dispatch 状態遷移と滞留 /
-  外部レビュー新規到着（publicのみ）/ CI 結論（publicのみ）。
+  PR コメント・レビュー新規到着（publicのみ、作者・bot を含む全投稿）/
+  CI 結論（publicのみ）。
 
 mode:
 - shadow: 起床させない。判定を shadow_log.jsonl に記録するだけ。
   「起こしたはず」の判定は前回観測との差分で出す（cron 実績との突き合わせ用）。
 - live: ack（処理済み状態）との差分で起床する。エージェントがサイクル完了時に
-  `detector.py ack --target <id>` を実行して ack を現在状態へ進めるまで
-  起床条件は残る（at-least-once）。重複起床は抑止窓で防ぐ。
+  `detector.py ack --target <id>` を実行して ack を起床時 snapshot まで
+  進めるまで起床条件は残る（at-least-once）。処理中に観測した新しい変化は
+  ack に吸収されず、次の poll で改めて起床する。起床記録が無い ack（live
+  切替直後の初期 ack など）は現在の観測を基準にする。重複起床は抑止窓で防ぐ。
 
 取得失敗は「変化なし」と区別し、連続失敗が閾値を超えたら起床条件にする
 （スクリプトの無言死対策）。定期安全起床（safety_interval_secs）も持つ。
@@ -28,6 +31,7 @@ mode:
 pi-web-dispatch のローカル台帳（任意依存）を読む。
 """
 import argparse
+import copy
 import fcntl
 import json
 import re
@@ -49,6 +53,77 @@ PI_DISPATCH_DIR = None
 
 TERMINAL_LIKE = ("closed", "cancelled", "abandoned", "steered",
                  "replied", "blocked")
+
+KNOWN_CONFIG_KEYS = frozenset({
+    "mode", "safety_interval_secs", "suppress_window_secs",
+    "failure_wake_threshold", "pi_dispatch_dir", "targets",
+})
+
+
+class ConfigError(ValueError):
+    def __init__(self, errors):
+        self.errors = list(errors)
+        super().__init__("; ".join(self.errors))
+
+
+def validate_config(config):
+    """設定の明らかな誤りを検証し、違反があれば ConfigError を送出する。"""
+    if not isinstance(config, dict):
+        raise ConfigError(["config must be a JSON object"])
+    errors = []
+    if config.get("mode") not in ("shadow", "live"):
+        errors.append(
+            f"mode must be 'shadow' or 'live' (got {config.get('mode')!r})")
+    if "safety_interval_secs" in config:
+        v = config["safety_interval_secs"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+            errors.append(
+                f"safety_interval_secs must be a number > 0 (got {v!r})")
+    if "suppress_window_secs" in config:
+        v = config["suppress_window_secs"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+            errors.append(
+                f"suppress_window_secs must be a number >= 0 (got {v!r})")
+    if "failure_wake_threshold" in config:
+        v = config["failure_wake_threshold"]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            errors.append(
+                "failure_wake_threshold must be an integer >= 1 "
+                f"(got {v!r})")
+    if "pi_dispatch_dir" in config and not isinstance(
+            config["pi_dispatch_dir"], str):
+        errors.append(
+            "pi_dispatch_dir must be a string "
+            f"(got {config['pi_dispatch_dir']!r})")
+    targets = config.get("targets")
+    if not isinstance(targets, list) or not targets:
+        errors.append("targets must be a non-empty list")
+    else:
+        seen = set()
+        for i, target in enumerate(targets):
+            if not isinstance(target, dict):
+                errors.append(f"targets[{i}] must be an object")
+                continue
+            tid = target.get("id")
+            if not isinstance(tid, str) or not tid:
+                errors.append(f"targets[{i}].id must be a non-empty string")
+            elif tid in seen:
+                errors.append(f"targets[{i}].id duplicates {tid!r}")
+            else:
+                seen.add(tid)
+            if target.get("kind") not in ("discover", "pr"):
+                errors.append(
+                    f"targets[{i}].kind must be 'discover' or 'pr' "
+                    f"(got {target.get('kind')!r})")
+    if errors:
+        raise ConfigError(errors)
+    return config
+
+
+def unknown_config_keys(config):
+    if not isinstance(config, dict):
+        return []
+    return sorted(set(config) - KNOWN_CONFIG_KEYS)
 
 
 def load_json(path, default):
@@ -105,8 +180,19 @@ def fetch_open_prs(owner):
     if status != 200:
         raise RuntimeError(f"search API status {status}")
     data = json.loads(body)
+    if data.get("incomplete_results"):
+        raise RuntimeError("search API incomplete_results=true")
+    items = data.get("items")
+    total = data.get("total_count")
+    if not isinstance(items, list) or not isinstance(total, int):
+        raise RuntimeError("search API malformed response")
+    if total != len(items):
+        # per_page=100 を超える・部分結果は消失誤起床や未知PR見落としに
+        # つながるため、黙って使わず取得失敗として failure wake 経路へ回す。
+        raise RuntimeError(
+            f"search API truncated: total_count={total} returned={len(items)}")
     out = []
-    for item in data.get("items", []):
+    for item in items:
         repo = item["repository_url"].split("/repos/", 1)[1]
         out.append((repo, item["number"]))
     return sorted(out)
@@ -254,7 +340,8 @@ def pr_snapshot(target, now, etags):
         pr = json.loads(body)
         snap["pr_state"] = ("merged" if pr.get("merged_at")
                             else pr.get("state"))
-        # 外部レビュー新規到着：issue comments + reviews の最新ID
+        # PR コメント・レビュー新規到着：issue comments + reviews の最新ID
+        # （作者・bot を含む全投稿。投稿者の絞り込みはしない）
         latest = []
         for path in (f"/repos/{repo}/issues/{number}/comments?per_page=1"
                      "&sort=created&direction=desc",
@@ -266,8 +353,13 @@ def pr_snapshot(target, now, etags):
                 continue
             if status != 200:
                 raise RuntimeError(f"API {key} status {status}")
-            etags[key] = hdrs.get("ETag")
             items = json.loads(body)
+            if key.endswith("/reviews") and len(items) >= 100:
+                # 100件超では先頭ページ末尾が最新とは限らない。部分結果で
+                # 見落とすより取得失敗として failure wake 経路へ回す。
+                raise RuntimeError(
+                    f"API {key} page limit reached: {len(items)} items")
+            etags[key] = hdrs.get("ETag")
             value = items[-1]["id"] if items else None
             etags[key + ":value"] = value
             latest.append(value)
@@ -324,9 +416,30 @@ def diff_reasons(prev, cur, path=""):
 
 # ---------- 本体 ----------
 
+def apply_ack(config, state, target_id, now):
+    """ack を起床時 snapshot まで進める。起床記録が無い場合は現在観測を基準にする。"""
+    tstate = state[target_id]
+    pending = tstate.get("pending_wake")
+    if pending is not None and "snapshot" in pending:
+        tstate["acked"] = copy.deepcopy(pending["snapshot"])
+        tstate["acked_wake_at"] = pending.get("at")
+    else:
+        tstate["acked"] = copy.deepcopy(tstate.get("observed"))
+    tstate["acked_at"] = now
+    tstate["last_safety_at"] = now
+    safety = config.get("safety_interval_secs", 21600)
+    tstate["safety_slot"] = int(now // safety)
+    tstate.pop("pending_wake", None)
+    # 直前の起床に対する抑止窓を引き継ぐと、ack 後に残った未処理変化の
+    # 最初の poll まで抑止されてしまうため、ack で解除する。
+    tstate.pop("last_wake_at", None)
+    return tstate
+
+
 def evaluate(config, state, now, snapshot_fns=None):
     """1サイクル評価。state を更新し、結果 dict を返す（保存は呼び出し側）。"""
-    mode = config.get("mode", "shadow")
+    validate_config(config)
+    mode = config["mode"]
     results = []
     for target in config["targets"]:
         tid = target["id"]
@@ -424,6 +537,11 @@ def evaluate(config, state, now, snapshot_fns=None):
                 entry["reasons"] = live_reasons
                 if live_reasons:
                     tstate["last_wake_at"] = now
+                    tstate["pending_wake"] = {
+                        "snapshot": copy.deepcopy(cur),
+                        "at": now,
+                        "reasons": list(live_reasons),
+                    }
         else:
             entry["would_wake"] = bool(reasons)
         results.append(entry)
@@ -447,17 +565,31 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     config = load_json(CONFIG_PATH, None)
-    global PI_DISPATCH_DIR
-    if config and config.get("pi_dispatch_dir"):
-        PI_DISPATCH_DIR = Path(config["pi_dispatch_dir"]).expanduser()
     if config is None:
-        print(json.dumps({"decision": "silent",
-                          "error": "config.json missing"}))
+        print(json.dumps({"error": "config.json missing or invalid JSON"}))
         return 1
+    try:
+        validate_config(config)
+    except ConfigError as e:
+        print(json.dumps({"error": "invalid config",
+                          "reasons": e.errors}, ensure_ascii=False))
+        return 1
+    unknown = unknown_config_keys(config)
+    if unknown:
+        print(json.dumps({"warning": "unknown config keys ignored",
+                          "keys": unknown}, ensure_ascii=False),
+              file=sys.stderr)
+    global PI_DISPATCH_DIR
+    if config.get("pi_dispatch_dir"):
+        PI_DISPATCH_DIR = Path(config["pi_dispatch_dir"]).expanduser()
     with open(LOCK_PATH, "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if args.command in ("ack", "status"):
+                print(json.dumps({"error": "locked",
+                                  "command": args.command}))
+                return 1
             print(json.dumps({"decision": "silent", "skipped": "locked"}))
             return 0
         state = load_json(STATE_PATH, {})
@@ -465,12 +597,7 @@ def main(argv=None):
             if not args.target or args.target not in state:
                 print(json.dumps({"error": "unknown target"}))
                 return 1
-            tstate = state[args.target]
-            tstate["acked"] = tstate.get("observed")
-            tstate["acked_at"] = time.time()
-            tstate["last_safety_at"] = time.time()
-            safety = config.get("safety_interval_secs", 21600)
-            tstate["safety_slot"] = int(time.time() // safety)
+            apply_ack(config, state, args.target, time.time())
             save_json_atomic(STATE_PATH, state)
             print(json.dumps({"acked": args.target}))
             return 0

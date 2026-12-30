@@ -23,6 +23,11 @@ there is no user-side hook to replace them with.
   then acknowledges with `python3 detector.py ack --target <id>`.
   Until acked, the wake condition remains (at-least-once), with a
   suppression window against duplicate wakes.
+- Ack advances the acknowledged baseline only to the snapshot that
+  triggered the wake. Changes observed while the agent is working stay
+  pending and wake the agent on the next poll. An ack with no pending
+  wake (for example the initial ack after switching to live) baselines
+  the current observation.
 - A periodic safety wake (default 6 hours, phase-aligned across
   targets) and a consecutive-fetch-failure threshold (default 3,
   through the same suppression window) cover a silently dead detector
@@ -34,9 +39,10 @@ there is no user-side hook to replace them with.
   active/converged PRs disappearing from the open list (transition
   only, so private or stale entries do not wake every poll).
 - `pr` target: composite signals — head SHA, base SHA (a merge into
-  the base can leave the head unchanged), PR state and external
-  review arrivals (public repos, unauthenticated API), and optional
-  pi-web-dispatch dispatch state transitions and stalls.
+  the base can leave the head unchanged), PR state and new PR
+  comments/reviews (public repos, unauthenticated API; all authors
+  including the PR author and bots), and optional pi-web-dispatch
+  dispatch state transitions and stalls.
 - CI conclusions are recorded in the snapshot but are not a wake
   reason: they flip back and forth and caused false wakes in shadow
   measurement.
@@ -50,6 +56,11 @@ actually found over a representative period, then switch to
 `"mode": "live"`, ack each target once, and disable the replaced jobs
 (keep them as a rollback path and as the procedure the woken agent
 follows).
+
+The detector appends one JSON line with the full snapshot to
+`shadow_log.jsonl` on every poll in both shadow and live mode. The file
+grows over time and is not read by the detector, so it is safe to delete
+or rotate at any time; detector state lives in `state.json`.
 
 In the author's 24-hour shadow run (206 polls), every real change —
 18 head movements, 3 new PRs, merges, dispatch terminals — was
@@ -67,7 +78,10 @@ frequencies, then shadow again.
    `~/workspace/token-watch/`. Edit targets and thresholds.
    `config.json`, `state.json`, and `shadow_log.jsonl` are runtime
    state; keep them out of git (the bundled `.gitignore` is a
-   whitelist).
+   whitelist). Invalid configuration values (for example an unknown
+   `mode` or `safety_interval_secs` <= 0) fail loudly with a non-zero
+   exit instead of running silently; unknown keys produce a warning
+   only.
 2. Create a hook that runs the detector and wakes on `wake`
    (see `examples/gh-watch-detector.sh`), delivering to the chat
    that owns the monitoring cycle.
@@ -95,10 +109,11 @@ equivalent, the core ports as-is.
 
 ## Tests
 
-`test_detector.py` (11 tests): known-list parsing, disappearance
+`test_detector.py` (18 tests): known-list parsing, disappearance
 transitions, base-movement detection, stalls, shadow/live/ack/
-suppression, failure threshold and failure-wake suppression, CI-flip
-non-waking, safety-wake phase alignment. Runs under pytest, or call
-the functions directly.
+suppression, ack snapshot pinning and initial ack baseline, failure
+threshold and failure-wake suppression, CI-flip non-waking, safety-wake
+phase alignment, config validation, API partial-result guards, and lock
+contention behavior. Runs under pytest, or call the functions directly.
 
 MIT licensed.

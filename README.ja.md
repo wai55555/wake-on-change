@@ -22,6 +22,10 @@ hook で置き換える口がありません。
 - `wake` のとき、エージェントは既存の監視サイクルをそのまま実行し、
   `python3 detector.py ack --target <id>` で処理済みを進めます。
   ack するまで起床条件は残り（at-least-once）、重複起床は抑止窓で防ぎます。
+- ack は起床原因になった snapshot までしか acked 基準を進めません。
+  エージェント処理中に観測した変化は未処理のまま残り、次の poll で
+  改めて起床します。起床記録が無い ack（live 切替直後の初期 ack など）は
+  現在の観測を基準にします。
 - 定期安全起床（既定6時間、全対象で位相一致）と取得連続失敗の閾値
   （既定3回、同じ抑止窓を通す）が、検知スクリプトの無言死や信号の
   取りこぼしを拾います。
@@ -32,8 +36,9 @@ hook で置き換える口がありません。
   active/converged PR の open 一覧からの消失（遷移のみ。private や
   古い行で毎 poll 起床しないため）。
 - `pr` 対象：複合信号。head SHA、base SHA（base へのマージでは head が
-  動かないことがある）、PR state と外部レビュー到着（public repo、
-  未認証API）、任意で pi-web-dispatch の dispatch 状態遷移と滞留。
+  動かないことがある）、PR state と PR コメント・レビュー新規到着
+  （public repo、未認証API、作者・bot を含む全投稿）、任意で
+  pi-web-dispatch の dispatch 状態遷移と滞留。
 - CI 結論は snapshot に記録しますが起床理由にはしません。往復フリップで
   誤起床したためです（shadow 実測）。
 
@@ -44,6 +49,11 @@ hook で置き換える口がありません。
 代表的な期間で実績と突き合わせます。取りこぼしが無ければ
 `"mode": "live"` にし、対象ごとに ack を初期化して、置き換えたジョブを
 無効化します（削除せず、戻し経路と起床時手順書として残す）。
+
+detector は shadow・live のどちらでも毎 poll、snapshot 全体を1行の
+JSON として `shadow_log.jsonl` に追記します。ファイルは増え続けますが
+detector は読み戻さないため、いつ削除・ローテーションしても安全です。
+検知状態は `state.json` にあります。
 
 作者の24時間 shadow（poll 206回）では、head 移動18回・新規PR 3件・
 merge・dispatch 終端のすべてを検知し、新規PRは作成から約76秒で
@@ -59,6 +69,8 @@ poll 頻度を分離してから再 shadow してください。
    `~/workspace/token-watch/`）へ置き、対象と閾値を編集します。
    `config.json`・`state.json`・`shadow_log.jsonl` は実行時状態なので
    git に入れません（同梱 `.gitignore` はホワイトリスト形式）。
+   不正な設定値（未知の `mode` や `safety_interval_secs` <= 0 など）は
+   無言で動かず非ゼロ終了とエラー理由で失敗します。未知キーは警告のみです。
 2. detector を実行して `wake` で起こす hook を作り
    （`examples/gh-watch-detector.sh` 参照）、監視サイクルの担当
    チャットへ配信します。
@@ -84,8 +96,10 @@ private repo は、HTTP で公開したローカル clone の refs を読みま�
 
 ## テスト
 
-`test_detector.py` 11件：既知リスト解析、消失遷移、base 移動検知、
-滞留、shadow/live/ack/抑止、失敗閾値と失敗起床の抑止、ci フリップ
-無起床、安全起床の位相一致。pytest でも、関数直接実行でも回ります。
+`test_detector.py` 18件：既知リスト解析、消失遷移、base 移動検知、
+滞留、shadow/live/ack/抑止、ack の起床 snapshot 固定と初期 ack、
+失敗閾値と失敗起床の抑止、ci フリップ無起床、安全起床の位相一致、
+設定検証、API 部分結果ガード、lock 競合時の挙動。pytest でも、
+関数直接実行でも回ります。
 
 MIT ライセンス。
