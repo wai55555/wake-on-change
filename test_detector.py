@@ -354,3 +354,41 @@ def test_ack_and_status_locked_exit_nonzero():
     finally:
         d.CONFIG_PATH, d.STATE_PATH, d.LOG_PATH, d.LOCK_PATH = old_paths
         d.fcntl.flock = old_flock
+
+
+def test_exclude_target_filters_cycle():
+    # main() の対象絞り込み: --target と --exclude-target が cycle に効く
+    with tempfile.TemporaryDirectory() as td:
+        td = pathlib.Path(td)
+        cfg = {"mode": "shadow", "targets": [
+            {"id": "t1", "kind": "pr"}, {"id": "t2", "kind": "pr"}]}
+        (td / "config.json").write_text(json.dumps(cfg))
+        orig = (d.CONFIG_PATH, d.STATE_PATH, d.LOG_PATH, d.LOCK_PATH,
+                d.pr_snapshot)
+        d.CONFIG_PATH = td / "config.json"
+        d.STATE_PATH = td / "state.json"
+        d.LOG_PATH = td / "shadow_log.jsonl"
+        d.LOCK_PATH = td / "detector.lock"
+        d.pr_snapshot = lambda t, now, etags: {"head": "a"}
+        try:
+            for argv, want in (
+                    (["cycle", "--exclude-target", "t2", "--dry-run"],
+                     ["t1"]),
+                    (["cycle", "--target", "t2", "--dry-run"], ["t2"])):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    assert d.main(argv) == 0
+                r = json.loads(out.getvalue())
+                assert [x["target"] for x in r["results"]] == want
+            # 未知 id は無言で無効化せずエラー（typo で除外が効かない防止）
+            for argv in (["cycle", "--exclude-target", "nope", "--dry-run"],
+                         ["cycle", "--target", "nope", "--dry-run"],
+                         ["cycle", "--exclude-target", "t1",
+                          "--exclude-target", "t2", "--dry-run"]):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    assert d.main(argv) == 1
+                assert "error" in json.loads(out.getvalue())
+        finally:
+            (d.CONFIG_PATH, d.STATE_PATH, d.LOG_PATH, d.LOCK_PATH,
+             d.pr_snapshot) = orig

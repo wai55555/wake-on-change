@@ -560,6 +560,9 @@ def main(argv=None):
     ap.add_argument("command", nargs="?", default="cycle",
                     choices=["cycle", "ack", "status"])
     ap.add_argument("--target")
+    ap.add_argument("--exclude-target", action="append", default=[],
+                    help="cycle 対象から外す target id（繰り返し可）。"
+                         "別 hook が担当する対象の混線防止")
     ap.add_argument("--dry-run", action="store_true",
                     help="状態・ログを書かない")
     args = ap.parse_args(argv)
@@ -613,7 +616,25 @@ def main(argv=None):
                                   for t in config["targets"]}},
                              ensure_ascii=False))
             return 0
-        result = evaluate(config, state, time.time())
+        known_ids = {t["id"] for t in config["targets"]}
+        requested = ([args.target] if args.target else []) \
+            + list(args.exclude_target)
+        unknown_ids = sorted(set(requested) - known_ids)
+        if unknown_ids:
+            print(json.dumps({"error": "unknown target id",
+                              "ids": unknown_ids}, ensure_ascii=False))
+            return 1
+        cfg = config
+        if args.target:
+            cfg = dict(cfg, targets=[t for t in cfg["targets"]
+                                     if t["id"] == args.target])
+        if args.exclude_target:
+            cfg = dict(cfg, targets=[t for t in cfg["targets"]
+                                     if t["id"] not in args.exclude_target])
+        if not cfg["targets"]:
+            print(json.dumps({"error": "no targets left after filtering"}))
+            return 1
+        result = evaluate(cfg, state, time.time())
         if not args.dry_run:
             save_json_atomic(STATE_PATH, state)
             append_log(result)
