@@ -616,6 +616,14 @@ def main(argv=None):
                                   for t in config["targets"]}},
                              ensure_ascii=False))
             return 0
+        known_ids = {t["id"] for t in config["targets"]}
+        requested = ([args.target] if args.target else []) \
+            + list(args.exclude_target)
+        unknown_ids = sorted(set(requested) - known_ids)
+        if unknown_ids:
+            print(json.dumps({"error": "unknown target id",
+                              "ids": unknown_ids}, ensure_ascii=False))
+            return 1
         cfg = config
         if args.target:
             cfg = dict(cfg, targets=[t for t in cfg["targets"]
@@ -623,6 +631,9 @@ def main(argv=None):
         if args.exclude_target:
             cfg = dict(cfg, targets=[t for t in cfg["targets"]
                                      if t["id"] not in args.exclude_target])
+        if not cfg["targets"]:
+            print(json.dumps({"error": "no targets left after filtering"}))
+            return 1
         result = evaluate(cfg, state, time.time())
         if not args.dry_run:
             save_json_atomic(STATE_PATH, state)

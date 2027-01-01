@@ -380,6 +380,15 @@ def test_exclude_target_filters_cycle():
                     assert d.main(argv) == 0
                 r = json.loads(out.getvalue())
                 assert [x["target"] for x in r["results"]] == want
+            # 未知 id は無言で無効化せずエラー（typo で除外が効かない防止）
+            for argv in (["cycle", "--exclude-target", "nope", "--dry-run"],
+                         ["cycle", "--target", "nope", "--dry-run"],
+                         ["cycle", "--exclude-target", "t1",
+                          "--exclude-target", "t2", "--dry-run"]):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    assert d.main(argv) == 1
+                assert "error" in json.loads(out.getvalue())
         finally:
             (d.CONFIG_PATH, d.STATE_PATH, d.LOG_PATH, d.LOCK_PATH,
              d.pr_snapshot) = orig
