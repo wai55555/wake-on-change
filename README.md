@@ -84,7 +84,10 @@ frequencies, then shadow again.
    only.
 2. Create a hook that runs the detector and wakes on `wake`
    (see `examples/gh-watch-detector.sh`), delivering to the chat
-   that owns the monitoring cycle.
+   that owns the monitoring cycle. If several hooks share one
+   config, scope each hook with `--target <id>` or
+   `--exclude-target <id>` (repeatable) so a change in another
+   hook's target does not wake the wrong chat.
 3. In the hook prompt, tell the agent to run its existing cycle for
    the woken target and then ack it. When a PR merges or closes,
    remove its target from `config.json` in the same cycle, or it
@@ -109,7 +112,7 @@ equivalent, the core ports as-is.
 
 ## Tests
 
-`test_detector.py` (18 tests): known-list parsing, disappearance
+`test_detector.py` (19 tests): known-list parsing, disappearance
 transitions, base-movement detection, stalls, shadow/live/ack/
 suppression, ack snapshot pinning and initial ack baseline, failure
 threshold and failure-wake suppression, CI-flip non-waking, safety-wake

@@ -73,7 +73,10 @@ poll 頻度を分離してから再 shadow してください。
    無言で動かず非ゼロ終了とエラー理由で失敗します。未知キーは警告のみです。
 2. detector を実行して `wake` で起こす hook を作り
    （`examples/gh-watch-detector.sh` 参照）、監視サイクルの担当
-   チャットへ配信します。
+   チャットへ配信します。複数の hook で1つの config を共有する
+   場合は、`--target <id>` か `--exclude-target <id>`（繰り返し可）
+   で各 hook の対象を絞り、他 hook の対象の変化で誤ったチャットが
+   起床しないようにしてください。
 3. hook の prompt には、起床した対象の既存サイクル実行と ack を
    明記します。PR が merge/close したら同じサイクルで
    `config.json` から対象を外してください。残すと base 移動等で
@@ -96,7 +99,7 @@ private repo は、HTTP で公開したローカル clone の refs を読みま�
 
 ## テスト
 
-`test_detector.py` 18件：既知リスト解析、消失遷移、base 移動検知、
+`test_detector.py` 19件：既知リスト解析、消失遷移、base 移動検知、
 滞留、shadow/live/ack/抑止、ack の起床 snapshot 固定と初期 ack、
 失敗閾値と失敗起床の抑止、ci フリップ無起床、安全起床の位相一致、
 設定検証、API 部分結果ガード、lock 競合時の挙動。pytest でも、
